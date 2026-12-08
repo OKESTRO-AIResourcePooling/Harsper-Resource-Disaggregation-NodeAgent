@@ -1,0 +1,6 @@
+# Normalize line endings to LF in the repository regardless of the
+# committer's platform (this split was staged on Windows, hence the
+# "LF will be replaced by CRLF" warnings git printed on every prior commit).
+* text=auto eol=lf
+*.pt binary
+*.zip binary
