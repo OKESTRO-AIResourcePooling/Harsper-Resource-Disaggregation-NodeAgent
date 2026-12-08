@@ -1,0 +1,387 @@
+syntax = "proto3";
+
+package rdma_resource;
+
+enum ResourceType {
+  RESOURCE_NONE = 0;
+  RESOURCE_MEMORY = 1;
+  RESOURCE_GPU = 2;
+  RESOURCE_NPU = 3;
+  RESOURCE_FPGA = 4;
+  RESOURCE_CUSTOM_ACCELERATOR = 5;
+}
+
+enum StatusCode {
+  STATUS_OK = 0;
+  STATUS_ERROR = 1;
+  STATUS_NO_RESOURCE = 2;
+  STATUS_NOT_FOUND = 3;
+  STATUS_INVALID_REQUEST = 4;
+}
+
+// Node 물리/배치 metadata (WBS 4.x, docs/architecture/node-metadata.md).
+// hostname..kernel_version은 node_agent가 자동 발견, rack/zone/capabilities는
+// 운영자가 CLI로 지정(안 주면 빈 값). 거의 안 바뀌므로 Register에만 싣고
+// Heartbeat엔 넣지 않는다.
+message NodeMetadata {
+  string hostname = 1;
+  string machine_id = 2;         // /etc/machine-id 원문 -- 외부 유출 금지 값(설계 문서 §8)
+  string primary_mac = 3;
+  string rdma_device_guid = 4;   // 없으면 ""
+  string os_release = 5;
+  string kernel_version = 6;
+  string rack = 7;               // 운영자 지정, 없으면 ""
+  string zone = 8;               // 운영자 지정, 없으면 ""
+  repeated string capabilities = 9;
+}
+
+// GPU/RNIC/NUMA Topology Inventory (WBS 14.1,
+// docs/REMOTE_ACCELERATOR_ARCHITECTURE.md). 전부 read-only /sys 탐지 결과 --
+// GPU가 없거나 RDMA 링크가 DOWN이어도 PCI 열거 자체는 가능하므로 빈 목록과
+// "탐지 안 됨"을 구분해 보고한다(resource-discovery 스킬 원칙과 동일, ERR-008).
+// Register에만 싣는다(거의 안 바뀜, node-metadata.md와 동일 근거).
+message NumaNodeTopology {
+  int32 node_id = 1;
+  string cpu_list = 2;     // 커널 cpulist 원문, 예: "0-7,16-23"
+  uint64 memory_bytes = 3; // 0이면 미확인(실제 0B와 구분 안 됨 -- NUMA 노드가
+                           // 메모리 0B인 경우는 실질적으로 없으므로 허용)
+}
+
+message PciAcceleratorInfo {
+  string pci_address = 1;  // 예: "0000:08:00.0"
+  string vendor_id = 2;    // 예: "0x10de"(NVIDIA), "0x1002"(AMD)
+  string device_id = 3;
+  string pci_class = 4;    // 예: "0x030200" (PCI Display Controller class)
+  int32 numa_node = 5;     // -1 = 미확인
+}
+
+message RdmaNicTopology {
+  string device_name = 1;  // 예: "rocep8s0f0"
+  string pci_address = 2;
+  int32 numa_node = 3;      // -1 = 미확인
+}
+
+message AcceleratorTopology {
+  repeated NumaNodeTopology numa_nodes = 1;
+  repeated PciAcceleratorInfo accelerators = 2; // GPU 없으면 빈 목록(정상)
+  repeated RdmaNicTopology rdma_nics = 3;
+}
+
+message NodeRegisterRequest {
+  int32 node_id = 1;        // DEPRECATED(alias): Host가 발급하는 진단용 표시 번호였음.
+                             // node_uuid 도입 후에는 무시하고 node_uuid만 신뢰할 것
+                             // (docs/architecture/node-identity-uuid.md).
+  string node_ip = 2;
+  int32 node_grpc_port = 3;
+  int32 node_rdma_port = 4;
+  uint64 total_memory = 5;
+  uint64 free_memory = 6;
+  int32 gpu_count = 7;
+  int32 npu_count = 8;
+  int32 fpga_count = 9;
+  string node_uuid = 10;     // 1차 identity. 빈 문자열이면 구버전 노드 -- Host는 기존
+                             // int node_id 전용 동작(DEC-004)으로 fallback.
+  NodeMetadata metadata = 11; // 없으면(구버전 노드) 빈 메시지 -- Host는 정상 취급.
+  int32 agent_proto_version = 12; // config::AGENT_PROTO_VERSION. Host는 로깅만, 거부 안 함
+                                   // (WBS 5.4). 0이면 이 필드 이전의 구버전 node_agent.
+  AcceleratorTopology topology = 13; // 없으면(구버전 노드) 빈 메시지 -- Host는 정상 취급.
+  // PAT-01 Round 3 R3-02 fix (docs/verification/accelerator-session-safe-reclaim/
+  // round-3-rdma-failure.md): alloc_id 목록 중 "이 Node 프로세스가 지금 실제로
+  // 알고 있는" 것 전부 (DeviceManager::known_alloc_ids() + ResourceAllocator::
+  // known_alloc_ids() 합집합). 하드 크래시 후 재시작한 Node는 이 목록이 (진짜로)
+  // 비어 있다 -- 단순 heartbeat 전송 실패(WBS 16.4 case b)라면 재시작 자체가 없었
+  // 으므로 재연결 전과 동일한 전체 목록이 채워진다. 이 필드는 proto3 repeated라서
+  // "비어 있음"과 "안 보냄(구버전)"을 구분할 수 없으므로, Host는 이 필드 자체가
+  // 아니라 agent_proto_version>=2(아래, common/include/config.h AGENT_PROTO_VERSION)로
+  // "이 필드를 채우는 node_agent인지"를 판단한다 -- version<2는 register_node()의
+  // reconcile 루프를 건너뛰어 기존 동작과 완전히 동일하게 유지된다.
+  repeated int32 known_alloc_ids = 14;
+}
+
+message NodeRegisterReply {
+  StatusCode status = 1;
+  string message = 2;
+  int32 assigned_node_id = 3; // Host가 이번 등록에 대해 부여한 진단용 alias.
+                                // node_uuid로 이미 알려진 노드라면 이전과 동일한 값 재사용.
+  // WBS 16.4 (docs/architecture/accelerator-session-failure-recovery.md):
+  // true면 Host가 이 node_uuid를 마지막으로 본 뒤 MonitorManager가 실제로 DEAD로
+  // 선언해(on_node_down) 이 노드의 모든 할당을 이미 제거했다는 뜻 -- Node는 로컬
+  // ResourceAllocator/DeviceManager/AcceleratorSessionManager 상태를 전부 버려야
+  // 한다(기존 동작, WBS 12.3 R3-01). false면 Host가 이 node_uuid를 계속 alive로
+  // 보고 있었다는 뜻(순간적 heartbeat 전송 실패 등으로 Node만 재연결을 트리거한
+  // 경우) -- Host의 할당 테이블이 이 노드 몫으로 전혀 손대지 않았으므로 Node는
+  // 로컬 상태를 그대로 보존해도 안전하다(WBS 14.4 Red Team Round 2 R2-04가 지적한
+  // "매 재연결마다 모든 Accelerator Session을 무조건 파괴"의 선택적 완화).
+  bool must_release_local_allocations = 4;
+}
+
+// WBS 8.1/8.2/8.4/8.5 (docs/architecture/rdma-counter-collector.md). QP/CQ/MR은
+// Node Agent 프로세스가 지금 보유한 개수(process-local), RX/TX/error/retry는
+// 그 노드의 RDMA NIC 포트 sysfs 카운터를 합산한 값 -- 모든 필드가 "지금 이 순간"의
+// 누적값이며, Host 쪽에서 델타를 내고 싶으면 연속된 두 Heartbeat/조회 값을 직접 비교한다
+// (이 메시지 자체는 델타를 계산하지 않음).
+message RdmaLiveCounters {
+  uint64 active_qp = 1;
+  uint64 active_cq = 2;
+  uint64 active_mr = 3;
+  uint64 rx_bytes = 4;
+  uint64 tx_bytes = 5;
+  uint64 rx_errors = 6;
+  uint64 tx_discards = 7;
+  uint64 retry_count = 8;
+}
+
+// WBS 16.2 (GPU/Framework Telemetry 통합, docs/architecture/
+// accelerator-telemetry-integration.md). GPU는 AcceleratorBackend가 실제로 아는
+// 값만 보고한다 -- Mock은 자신의 vram_[] 북키핑 합계(실제로 "사용 중"인 바이트,
+// 발명 아님)만 주고 total/utilization은 모델링하지 않았다고 정직하게 0/-1로 둔다.
+// Real은 cudaMemGetInfo(이미 dlopen된 libcudart) + libnvidia-ml.so(NVML, 있으면
+// best-effort dlopen, 없어도 VRAM 수치는 그대로 보고)로 채운다.
+message GpuDeviceTelemetry {
+  int32 device_id = 1;
+  bool available = 2;             // false면 이 device_id에 대해 아무 것도 모름
+  uint64 vram_used_bytes = 3;
+  uint64 vram_total_bytes = 4;    // 0 = 모델링 안 함(Mock) 또는 조회 실패
+  double utilization_percent = 5; // -1 = 조회 불가(NVML 없음/Mock)
+}
+
+// Execute()가 처리한 전체 호출 수/누적 처리 시간(OP_VECTOR_ADD + OP_TRT_ENGINE_EXECUTE
+// 합산) -- RdmaLiveCounters와 동일한 "누적값, 델타는 Host가 계산" 관례.
+message AcceleratorLiveTelemetry {
+  repeated GpuDeviceTelemetry gpu = 1;
+  uint64 execute_count = 2;
+  uint64 execute_total_micros = 3;
+  // Web Monitoring Plane Monitor 기능(Control Plane 소요시간 live 집계) -- Execute와
+  // 동일한 누적값/델타는-조회쪽에서-계산 관례. session_create는 SessionCreate()의
+  // backend_->create_stream() 호출만, asset_register는 AssetRegister()의
+  // backend_->register_engine() 호출만 측정한다(검증/조회 실패 경로는 제외 -- Execute()가
+  // 이미 execute_count/execute_total_micros에서 쓰는 것과 동일한 "실제 backend 작업 시간만"
+  // 관례).
+  uint64 session_create_count = 4;
+  uint64 session_create_total_micros = 5;
+  uint64 asset_register_count = 6;
+  uint64 asset_register_total_micros = 7;
+}
+
+message HeartbeatRequest {
+  int32 node_id = 1;
+  uint64 free_memory = 2;
+  int32 gpu_available = 3;
+  int32 npu_available = 4;
+  int32 fpga_available = 5;
+  int64 timestamp_ms = 6;
+  string node_uuid = 7;      // 1차 identity, 위와 동일 fallback 규칙.
+  RdmaLiveCounters rdma_counters = 8; // WBS 8.4. 구버전 노드는 빈 메시지(전부 0) -- Host는 정상 취급.
+  AcceleratorLiveTelemetry accel_telemetry = 9; // WBS 16.2.
+}
+
+message HeartbeatReply {
+  StatusCode status = 1;
+}
+
+message ResourceAllocRequest {
+  ResourceType resource_type = 1;
+  uint64 size = 2;
+  int32 count = 3;
+  string idempotency_key = 4; // 선택. 비어있으면(기존 호출자 전부) 중복확인 안 함 -- WBS 7.4,
+                               // docs/architecture/allocation-idempotency-and-ownership.md §3.1
+  string trace_id = 5; // 선택, PERF-09. 클라이언트가 생성한 추적용 opaque 문자열 -- Host/Node는
+                        // 로그에만 그대로 찍는다(의미 해석/강제 없음). 비어있으면(기존 호출자 전부)
+                        // 로그에 빈 문자열로 남을 뿐, 동작 변화 없음.
+}
+
+message ResourceAllocReply {
+  StatusCode status = 1;
+  string message = 2;
+  int32 alloc_id = 3;
+  int32 node_id = 4;         // DEPRECATED(alias) -- see NodeRegisterRequest.node_id.
+  string node_ip = 5;
+  int32 node_rdma_port = 6;
+  uint64 remote_addr = 7;
+  uint32 rkey = 8;
+  uint64 size = 9;
+  string node_uuid = 10;     // 1차 identity.
+  string ownership_key = 11; // 성공 시에만 채워짐 -- Free 때 반드시 같이 보내야 함(WBS 7.4,
+                              // docs/architecture/allocation-idempotency-and-ownership.md §3.2)
+  int32 node_grpc_port = 12; // WBS 14.4/14.5 -- type=GPU일 때만 의미 있음. Client가
+                              // AcceleratorControlService(이 alloc_id 위의 Session)를 열려면
+                              // Node의 gRPC 포트로 직접 연결해야 하는데, 지금까지는 RDMA
+                              // 데이터플레인 포트(node_rdma_port)만 알 수 있었음 -- additive 필드.
+}
+
+message ResourceFreeRequest {
+  int32 alloc_id = 1;
+  string ownership_key = 2; // 필수(WBS 7.4) -- AllocateResource 응답에서 받은 값과 일치해야 함
+  string trace_id = 3; // 선택, PERF-09. ResourceAllocRequest.trace_id와 동일 성격.
+}
+
+message ResourceFreeReply {
+  StatusCode status = 1;
+  string message = 2;
+}
+
+message ResourceStatusRequest {
+}
+
+message NodeStatus {
+  int32 node_id = 1;         // DEPRECATED(alias) -- see NodeRegisterRequest.node_id.
+  string node_ip = 2;
+  int32 node_grpc_port = 3;
+  int32 node_rdma_port = 4;
+  uint64 total_memory = 5;
+  uint64 free_memory = 6;
+  int32 gpu_count = 7;
+  int32 npu_count = 8;
+  int32 fpga_count = 9;
+  bool alive = 10;
+  string node_uuid = 11;     // 1차 identity.
+  NodeMetadata metadata = 12;
+  AcceleratorTopology topology = 13;
+  RdmaLiveCounters rdma_counters = 14; // WBS 8.5. 가장 최근 Heartbeat에서 받은 값의 스냅샷.
+  AcceleratorLiveTelemetry accel_telemetry = 15; // WBS 16.2. 가장 최근 Heartbeat 스냅샷.
+}
+
+// Host 자신의 Control Plane 소요시간(Node와 무관 -- Host가 직접 처리하는 AllocateResource/
+// FreeResource RPC 전체 시간, 누적값/델타는 조회쪽에서 계산하는 관례는 AcceleratorLiveTelemetry
+// 와 동일). Host는 RDMA Data Plane에 참여하지 않으므로(Client<->Node 직접 RDMA) Data Plane
+// 카운터는 없음 -- 지어내지 않음.
+message HostTelemetry {
+  uint64 allocate_count = 1;
+  uint64 allocate_total_micros = 2;
+  uint64 free_count = 3;
+  uint64 free_total_micros = 4;
+}
+
+message ResourceStatusReply {
+  repeated NodeStatus nodes = 1;
+  HostTelemetry host_telemetry = 2;
+}
+
+message AllocationQueryRequest {
+  int32 alloc_id = 1;
+}
+
+// Node -> Host 비동기 할당 실패 보고 (WBS 7.3,
+// docs/architecture/node-allocation-failure-reporting.md). 기존 Allocate/
+// FreeResource의 동기 실패(reply.status)와 달리, Host가 요청하지 않은
+// 시점에 Node가 "이 alloc_id는 더 이상 유효하지 않다"를 스스로 알릴 때 쓴다.
+message AllocationFailureReport {
+  int32 alloc_id = 1;
+  string node_uuid = 2; // 보고하는 노드 자신의 identity -- ownership 검사용
+  string reason = 3;
+}
+
+message AllocationFailureAck {
+  StatusCode status = 1;
+  string message = 2;
+}
+
+message AllocationQueryReply {
+  StatusCode status = 1;
+  int32 alloc_id = 2;
+  int32 node_id = 3;         // DEPRECATED(alias) -- see NodeRegisterRequest.node_id.
+  string node_ip = 4;
+  int32 node_rdma_port = 5;
+  uint64 remote_addr = 6;
+  uint32 rkey = 7;
+  uint64 size = 8;
+  string node_uuid = 9;      // 1차 identity.
+}
+
+message NodeAllocRequest {
+  int32 alloc_id = 1;
+  ResourceType resource_type = 2;
+  uint64 size = 3;
+  int32 count = 4;
+}
+
+message NodeAllocReply {
+  StatusCode status = 1;
+  string message = 2;
+  int32 alloc_id = 3;
+  uint64 remote_addr = 4;
+  uint32 rkey = 5;
+  uint64 size = 6;
+}
+
+message NodeFreeRequest {
+  int32 alloc_id = 1;
+}
+
+message NodeFreeReply {
+  StatusCode status = 1;
+  string message = 2;
+}
+
+// PAT-01 Round 4 R4-01 fix (docs/verification/accelerator-session-safe-reclaim/
+// round-4-security.md): HostAgent::register_node()'s R3-02 reconcile/sweep
+// loop previously trusted the *inbound* RegisterNode request's self-reported
+// known_alloc_ids completely -- but that request is reachable, under this
+// project's no-mTLS baseline, by anyone who knows a live node's
+// uuid/ip/grpc_port (all either logged or echoed back by other RPCs), so a
+// forged RegisterNode with known_alloc_ids=[] could make the Host sweep
+// (delete) a genuinely still-ACTIVE allocation the real Node never forgot.
+// This RPC lets Host independently ask the genuine Node process -- dialing
+// the already-on-record ip:grpc_port for that node_id, not any address taken
+// from the (possibly forged) inbound request -- what it actually, currently
+// holds, right before finalizing any sweep decision. Empty request: the
+// Node's identity is already implicit in which channel Host dials.
+message QueryHeldAllocationsRequest {
+}
+
+message QueryHeldAllocationsReply {
+  StatusCode status = 1;
+  repeated int32 alloc_id = 2; // same union DeviceManager::known_alloc_ids() +
+                                // ResourceAllocator::known_alloc_ids() already
+                                // computes for NodeRegisterRequest.known_alloc_ids
+}
+
+// Scheduler Decision Logging (WBS MON-06,
+// docs/architecture/scheduler-decision-logging.md). Read-only -- feeds the
+// Web Monitoring Plane's Scheduler View (MON-13) and the resource_client
+// --scheduler-decisions diagnostic. One CandidateInfo per Node considered
+// for a request; rejected ones carry reject_reason instead of scores.
+message SchedulerCandidateInfo {
+  int32 node_id = 1;
+  bool rejected = 2;
+  string reject_reason = 3;   // empty unless rejected
+  double capacity_score = 4;  // only meaningful if !rejected
+  double topology_score = 5;
+  double score = 6;
+}
+
+message SchedulerDecisionInfo {
+  uint64 decision_id = 1;
+  int64 timestamp_ms = 2;
+  ResourceType requested_type = 3;
+  uint64 requested_amount = 4;
+  repeated SchedulerCandidateInfo candidates = 5;
+  int32 selected_node_id = 6;  // -1 if nothing satisfied the request
+}
+
+message GetSchedulerDecisionsRequest {
+  int32 limit = 1; // 0 = server default (most recent 200, config::SCHEDULER_DECISION_HISTORY_SIZE)
+}
+
+message GetSchedulerDecisionsReply {
+  repeated SchedulerDecisionInfo decisions = 1; // most recent first
+}
+
+service HostControlService {
+  rpc RegisterNode(NodeRegisterRequest) returns (NodeRegisterReply);
+  rpc SendHeartbeat(HeartbeatRequest) returns (HeartbeatReply);
+
+  rpc AllocateResource(ResourceAllocRequest) returns (ResourceAllocReply);
+  rpc FreeResource(ResourceFreeRequest) returns (ResourceFreeReply);
+  rpc GetResourceStatus(ResourceStatusRequest) returns (ResourceStatusReply);
+  rpc QueryAllocation(AllocationQueryRequest) returns (AllocationQueryReply);
+  rpc ReportAllocationFailure(AllocationFailureReport) returns (AllocationFailureAck);
+  rpc GetSchedulerDecisions(GetSchedulerDecisionsRequest) returns (GetSchedulerDecisionsReply);
+}
+
+service NodeControlService {
+  rpc AllocateOnNode(NodeAllocRequest) returns (NodeAllocReply);
+  rpc FreeOnNode(NodeFreeRequest) returns (NodeFreeReply);
+  // PAT-01 Round 4 R4-01 fix: live cross-check, see QueryHeldAllocationsReply.
+  rpc QueryHeldAllocations(QueryHeldAllocationsRequest) returns (QueryHeldAllocationsReply);
+}

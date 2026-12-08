@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rdma-host-control-sdk"
+version = "0.1.0"
+description = "External Client SDK for the RDMA Resource Distribution System's Client <-> Host Agent Control Plane (HostControlService only)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = [
+    "grpcio>=1.60",
+    "protobuf>=4.21",
+]
+
+[project.urls]
+Homepage = "https://github.com/"  # TBD -- no public repository URL exists yet (internal project)
+
+[tool.setuptools.packages.find]
+include = ["rdma_hostctl*"]
+
+[tool.setuptools.package-data]
+rdma_hostctl = ["generated/*.py"]

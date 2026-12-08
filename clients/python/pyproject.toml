@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rdma-resource-sdk"
+version = "1.0.0"
+description = "Ergonomic Python SDK for the RDMA Remote GPU Resource Distribution System"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = [
+    "grpcio>=1.60",
+    "protobuf>=4.21",
+    "numpy>=1.24",
+    "Pillow>=10.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/"  # TBD -- no public repository URL exists yet (internal project)
+
+# The package root is this directory (clients/python/), not the repo root --
+# `rdma_resource` is a real subpackage, but it depends on sibling flat
+# modules (accel_client.py, pytorch_adapter.py, tensorflow_adapter.py,
+# tensorrt_adapter.py) and the generated protobuf stubs (generated/) that
+# all live next to it, not inside it (see rdma_resource/client.py's
+# sys.path.insert). Packaging the whole directory together -- instead of
+# moving those files into rdma_resource/ -- keeps every existing caller
+# (Framework Adapters, tests/e2e/cat_dog) working unmodified (minimal blast
+# radius, Ponytail "do not rewrite working code without justification").
+[tool.setuptools]
+py-modules = ["accel_client", "pytorch_adapter", "tensorflow_adapter", "tensorrt_adapter"]
+
+[tool.setuptools.packages.find]
+include = ["rdma_resource*", "generated*"]
+
+[tool.setuptools.package-data]
+generated = ["*.py"]
+rdma_resource = ["_models_data/*.pt"]

@@ -1,0 +1,178 @@
+syntax = "proto3";
+
+package rdma_resource.accel;
+
+import "resource_control.proto";
+
+// WBS 14.2 (docs/architecture/remote-accelerator-protocol-session.md) proposed this schema;
+// WBS 14.4/14.5/14.6 (docs/architecture/remote-gpu-memory-and-data-path.md) implement it.
+// Registered on node_agent's existing gRPC server/port (same as NodeControlService) --
+// no new port or process. Authorized for the "rdma-client" cert role (the same client
+// that called HostControlService.AllocateResource(GPU) to get accelerator_alloc_id).
+
+enum SessionState {
+  SESSION_CREATED     = 0;
+  SESSION_RESERVED    = 1;
+  SESSION_CONFIGURING = 2;
+  SESSION_READY       = 3;
+  SESSION_ACTIVE      = 4;
+  SESSION_RELEASING   = 5;
+  SESSION_RELEASED    = 6;
+  SESSION_FAILED      = 7;
+  // PAT-01 (docs/patent/PAT01_STATE_MACHINE.md §5, additive): two-phase safe
+  // reclaim sub-states, only ever set when AcceleratorSessionManager is
+  // constructed with enable_safe_reclaim=true (default false -- see
+  // common/include/config.h ENABLE_SAFE_RECLAIM_DEFAULT). When disabled,
+  // SESSION_RELEASING/SESSION_RELEASED above stay exactly as unused as they
+  // already were before this change.
+  SESSION_REVOKING     = 8;
+  SESSION_DRAINING     = 9;
+  SESSION_INVALIDATING = 10;
+  SESSION_QUARANTINED  = 11;
+}
+
+enum BackendType { BACKEND_CUDA = 0; BACKEND_HIP_ROCM = 1; BACKEND_NPU = 2; BACKEND_FPGA = 3; }
+
+message AcceleratorSession {
+  string session_id = 1;
+  string client_id = 2;
+  string node_uuid = 3;
+  int32 accelerator_alloc_id = 4;
+  BackendType backend_type = 5;
+  SessionState state = 6;
+  uint64 generation = 7;
+  int64 lease_expires_ms = 8;
+  // WBS rdma_resource SDK (clients/python/rdma_resource/): the backend's own
+  // runtime device ordinal this session is bound to (already tracked
+  // internally as SessionEntry::device_id since WBS 14.4, just never
+  // exposed before) -- the same numbering space as GpuDeviceTelemetry.
+  // device_id (WBS 16.2), NOT a PCI topology index (AcceleratorTopology's
+  // accelerators[] is a different enumeration domain, see
+  // docs/architecture/web-monitoring-plane.md §11 for why those two are
+  // never conflated in this project).
+  int32 device_id = 9;
+}
+
+message SessionCreateRequest  { string client_id = 1; int32 accelerator_alloc_id = 2; BackendType backend_type = 3;
+                                  string trace_id = 4; } // 선택, PERF-09. resource_control.proto의 trace_id와 동일 성격.
+// WBS 12.4-style Red Team finding (R4-01, Critical, Phase 14 Round 4):
+// session_id/memory_handle/tensor_id are plain sequential counters and every
+// caller shares one "rdma-client" cert (no per-client identity) -- without
+// something unpredictable, any client can enumerate another client's
+// session_id and fully hijack it (read/inject/execute/destroy). session_token
+// closes this the same way ownership_key already closes the analogous gap for
+// plain AllocateResource/FreeResource: generated with getrandom() (see
+// host_agent.cpp's generate_ownership_key() fix, WBS 12.4/ERR-023), returned
+// ONLY here at creation, and required on every other RPC below that takes a
+// session_id. Never echoed back by GetSessionStatus or embedded in
+// AcceleratorSession (so holding read access to session status never leaks it).
+message SessionCreateReply    { rdma_resource.StatusCode status = 1; string message = 2; AcceleratorSession session = 3;
+                                  string session_token = 4; }
+message SessionReleaseRequest { string session_id = 1; string session_token = 2; }
+message SessionReleaseReply   { rdma_resource.StatusCode status = 1; string message = 2; }
+message SessionStatusRequest  { string session_id = 1; string session_token = 2; }
+message SessionStatusReply    { rdma_resource.StatusCode status = 1; AcceleratorSession session = 2; }
+
+message MemoryAllocRequest  { string session_id = 1; uint64 bytes = 2; string session_token = 3; }
+message MemoryAllocReply    { rdma_resource.StatusCode status = 1; string message = 2; string memory_handle = 3; uint64 generation = 4; }
+message MemoryFreeRequest   { string session_id = 1; string memory_handle = 2; string session_token = 3; }
+message MemoryFreeReply     { rdma_resource.StatusCode status = 1; string message = 2; }
+
+message TensorCreateRequest { string session_id = 1; string memory_handle = 2;
+                               string dtype = 3; repeated int64 shape = 4; repeated int64 stride = 5;
+                               string session_token = 6; }
+message TensorCreateReply   { rdma_resource.StatusCode status = 1; string message = 2; string tensor_id = 3; uint64 generation = 4; }
+message TensorReleaseRequest{ string session_id = 1; string tensor_id = 2; string session_token = 3; }
+message TensorReleaseReply  { rdma_resource.StatusCode status = 1; string message = 2; }
+
+// WBS 14.5: Tensor RDMA data path. Not part of the 14.2 frozen schema --
+// 14.2 §3.4 explicitly deferred "how a caller gets an RDMA descriptor for a
+// tensor" to 14.5. The host-side bounce buffer behind memory_handle is
+// registered via the exact same RdmaMemoryManager::register_region() that
+// ResourceAllocator uses for plain memory allocations (see design doc §5.1).
+message TensorRdmaBindRequest  { string session_id = 1; string tensor_id = 2; string session_token = 3; }
+message TensorRdmaBindReply    { rdma_resource.StatusCode status = 1; string message = 2;
+                                   uint64 remote_addr = 3; uint32 rkey = 4; }
+// Call after RDMA-WRITEing tensor bytes into the bound bounce buffer --
+// triggers AcceleratorBackend::memcpy_h2d() into the real/mock VRAM handle.
+message TensorCommitH2DRequest { string session_id = 1; string tensor_id = 2; string session_token = 3; }
+message TensorCommitH2DReply   { rdma_resource.StatusCode status = 1; string message = 2; }
+// Call before RDMA-READing tensor bytes out of the bound bounce buffer --
+// triggers AcceleratorBackend::memcpy_d2h() from the real/mock VRAM handle.
+message TensorFetchD2HRequest  { string session_id = 1; string tensor_id = 2; string session_token = 3; }
+message TensorFetchD2HReply    { rdma_resource.StatusCode status = 1; string message = 2; }
+
+// Opaque execution entry point (Kernel Launch / Engine Execute / compiled-region
+// call all funnel through here -- see design doc §6 for this PoC's minimal
+// opaque_descriptor format until a Framework Adapter (Phase 15) defines its own).
+message ExecuteRequest  { string session_id = 1; bytes opaque_descriptor = 2; repeated string input_tensor_ids = 3;
+                           repeated string output_tensor_ids = 4; string session_token = 5;
+                           string trace_id = 6; } // 선택, PERF-09.
+// gpu_preparation_ms는 PERF-08(pytorch_run_once.py --timing-out)의 model_load_ms를 그대로
+// 올린 값이다(framework="pytorch"일 때만, 그것도 측정 성공했을 때만) -- optional이라 미설정은
+// "측정 안 됨"과 "0ms"를 구분한다(§11 "측정되지 않은 값에 0을 넣지 않는다" 원칙 그대로).
+message ExecuteReply    { rdma_resource.StatusCode status = 1; string message = 2;
+                           optional double gpu_preparation_ms = 3; }
+message SynchronizeRequest { string session_id = 1; string session_token = 2; }
+message SynchronizeReply   { rdma_resource.StatusCode status = 1; string message = 2; }
+
+// WBS 15.4 (docs/architecture/framework-adapters-and-engine-cache.md §3.3):
+// TensorRT Engine Cache -- a client uploads a compiled asset's bytes (a
+// serialized TensorRT engine for this PoC) ONCE, gets back an asset_id, and
+// every later Execute(OP_TRT_ENGINE_EXECUTE) referencing that asset_id reuses
+// it without re-uploading. session_token-gated exactly like every other
+// session-scoped RPC (WBS 14.4 Round 4 R4-01 pattern -- no new auth gap).
+message AssetRegisterRequest { string session_id = 1; string session_token = 2;
+                                string framework = 3; bytes blob = 4; }
+message AssetRegisterReply   { rdma_resource.StatusCode status = 1; string message = 2; string asset_id = 3; }
+message AssetReleaseRequest  { string session_id = 1; string session_token = 2; string asset_id = 3; }
+message AssetReleaseReply    { rdma_resource.StatusCode status = 1; string message = 2; }
+
+// WBS 17/MON-05 (docs/architecture/accelerator-session-monitoring.md): a
+// read-only listing of every session currently held on this node, for the
+// Web Monitoring Plane. Reuses AcceleratorSession as-is -- that message
+// already never carries session_token (see SessionCreateReply's comment),
+// so this listing cannot leak a credential that would let the Monitoring
+// Server (or anyone reading its API) hijack a session it only has read
+// access to.
+message ListSessionsRequest {}
+message ListSessionsReply { rdma_resource.StatusCode status = 1; repeated AcceleratorSession sessions = 2; }
+
+// PAT-01 (docs/patent/PAT01_STATE_MACHINE.md §3.2, additive, PROPOSED):
+// explicit lease renewal -- deliberately NOT implicit on ordinary activity
+// (see that section for why). No-op (STATUS_OK, lease_remaining_ms=0) when
+// the owning AcceleratorSessionManager has enable_safe_reclaim=false.
+message SessionRenewLeaseRequest { string session_id = 1; string session_token = 2; }
+message SessionRenewLeaseReply   { rdma_resource.StatusCode status = 1; string message = 2;
+                                     int64 lease_remaining_ms = 3; }
+
+// PAT-01 (docs/patent/PAT01_STATE_MACHINE.md §4.3, additive, PROPOSED): the
+// D2H direction's missing "client finished reading the bounce buffer" ACK --
+// without this, active_rdma_ops for a D2H tensor only ever clears via
+// DRAIN_TIMEOUT (see that section). Calling this when enable_safe_reclaim is
+// false is harmless (STATUS_OK, no-op) -- the counter it decrements is never
+// read by anything in that mode.
+message TensorReadCompleteRequest { string session_id = 1; string tensor_id = 2; string session_token = 3; }
+message TensorReadCompleteReply   { rdma_resource.StatusCode status = 1; string message = 2; }
+
+service AcceleratorControlService {
+  rpc SessionCreate(SessionCreateRequest) returns (SessionCreateReply);
+  rpc SessionRelease(SessionReleaseRequest) returns (SessionReleaseReply);
+  rpc GetSessionStatus(SessionStatusRequest) returns (SessionStatusReply);
+  rpc MemoryAlloc(MemoryAllocRequest) returns (MemoryAllocReply);
+  rpc MemoryFree(MemoryFreeRequest) returns (MemoryFreeReply);
+  rpc TensorCreate(TensorCreateRequest) returns (TensorCreateReply);
+  rpc TensorRelease(TensorReleaseRequest) returns (TensorReleaseReply);
+  rpc TensorRdmaBind(TensorRdmaBindRequest) returns (TensorRdmaBindReply);
+  rpc TensorCommitH2D(TensorCommitH2DRequest) returns (TensorCommitH2DReply);
+  rpc TensorFetchD2H(TensorFetchD2HRequest) returns (TensorFetchD2HReply);
+  rpc Execute(ExecuteRequest) returns (ExecuteReply);
+  rpc Synchronize(SynchronizeRequest) returns (SynchronizeReply);
+  rpc AssetRegister(AssetRegisterRequest) returns (AssetRegisterReply);
+  rpc AssetRelease(AssetReleaseRequest) returns (AssetReleaseReply);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsReply);
+
+  // PAT-01, additive (docs/patent/PAT01_STATE_MACHINE.md §3.2/§4.3, PROPOSED).
+  rpc SessionRenewLease(SessionRenewLeaseRequest) returns (SessionRenewLeaseReply);
+  rpc TensorReadComplete(TensorReadCompleteRequest) returns (TensorReadCompleteReply);
+}

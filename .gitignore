@@ -1,0 +1,63 @@
+# Claude Code personal settings (never shared/committed)
+.claude/settings.local.json
+
+# build outputs
+build/
+build-*/
+generated/
+# ...except monitoring/backend/generated/ (WBS MON-07): those are the gRPC
+# Python stubs for proto/resource_control.proto, intentionally checked in so
+# `monitoring/backend` runs without a protoc step (see its README.md).
+!monitoring/backend/generated/
+!monitoring/backend/generated/**
+
+# monitoring/backend runtime artifacts (WBS MON-07/08)
+monitoring/backend/data/
+monitoring/backend/.pytest_cache/
+**/__pycache__/
+
+# monitoring/frontend (WBS MON-09)
+monitoring/frontend/node_modules/
+monitoring/frontend/dist/
+
+# clients/python/rdma_resource SDK wheel build (WBS SDK-04) -- dist/*.whl
+# and _models_data/ (packaged copy of tests/e2e/cat_dog's model, see
+# prepare_release_assets.sh) are build-time artifacts, never source.
+clients/python/dist/
+clients/python/rdma_resource/_models_data/
+*.egg-info/
+
+# Release build output (WBS SDK-16/20, scripts/release/build_release.sh) --
+# regenerated per release, never source.
+dist-release/
+RDMA-Resource-SDK-v*.tar.gz*
+
+# mTLS material (WBS 5.2) -- never commit keys/certs. scripts/gen_certs.sh
+# regenerates them; only that script is tracked.
+certs/
+*.key
+*.crt
+*.pem
+*.csr
+*.srl
+
+# SSH credentials / generic secrets (WBS 11.4, CLAUDE.md "Remote Access
+# Safety" -- these never belong in this repo; the project's actual SSH keys
+# live only in the operator's own ~/.ssh/, outside this tree).
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*credentials*
+*password*
+.env
+.env.*
+# ...except .env.example files (templates, never real secrets) -- e.g.
+# monitoring/frontend/.env.example documents VITE_API_BASE_URL.
+!**/.env.example
+
+# node_agent local identity state (WBS 3.4)
+.rdma_node_agent/
+
+# editor / OS
+*.swp
+.DS_Store
