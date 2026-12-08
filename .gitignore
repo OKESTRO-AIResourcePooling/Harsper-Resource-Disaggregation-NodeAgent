@@ -5,20 +5,7 @@
 build/
 build-*/
 generated/
-# ...except monitoring/backend/generated/ (WBS MON-07): those are the gRPC
-# Python stubs for proto/resource_control.proto, intentionally checked in so
-# `monitoring/backend` runs without a protoc step (see its README.md).
-!monitoring/backend/generated/
-!monitoring/backend/generated/**
-
-# monitoring/backend runtime artifacts (WBS MON-07/08)
-monitoring/backend/data/
-monitoring/backend/.pytest_cache/
 **/__pycache__/
-
-# monitoring/frontend (WBS MON-09)
-monitoring/frontend/node_modules/
-monitoring/frontend/dist/
 
 # clients/python/rdma_resource SDK wheel build (WBS SDK-04) -- dist/*.whl
 # and _models_data/ (packaged copy of tests/e2e/cat_dog's model, see
