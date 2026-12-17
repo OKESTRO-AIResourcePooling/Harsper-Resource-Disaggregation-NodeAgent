@@ -1,0 +1,17 @@
+{
+  "csv_in": "reports/performance/cmd_rtt_resnet240_20261119_170001.csv",
+  "total": 10000,
+  "success": 10000,
+  "failed": 0,
+  "min_us": 61.076,
+  "avg_us": 62.7379,
+  "max_us": 411.552,
+  "stddev_us": 7.79516,
+  "p50_us": 62.194,
+  "p85_us": 62.5782,
+  "p90_us": 62.6941,
+  "p95_us": 62.874,
+  "p99_us": 77.4597,
+  "sla_p90_us": 50,
+  "verdict": "FAIL"
+}

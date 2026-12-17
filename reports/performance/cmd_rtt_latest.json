@@ -1,0 +1,15 @@
+{
+  "csv_in": "/home/harsper-host/rdma-resource-system_fixed/scripts/../reports/performance/cmd_rtt_latest.csv",
+  "total": 10000,
+  "success": 10000,
+  "failed": 0,
+  "min_us": 57.767,
+  "avg_us": 58.9389,
+  "max_us": 335.488,
+  "stddev_us": 6.3232,
+  "p50_us": 58.4955,
+  "p85_us": 58.7831,
+  "p90_us": 58.882,
+  "p95_us": 59.297,
+  "p99_us": 67.5361
+}
